@@ -1,134 +1,62 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Copy-SFA v2 routing: keyword-contract parity with v1 and loader guards."""
+"""Validate the bundled Copy-SFA v2 path before the first graph capture."""
 
-import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-import vllm_ascend.hisparse.fused_ops as fused_ops
-from vllm_ascend.hisparse.fused_ops import (
-    _COPYSFA_V2_PACKAGE,
-    C8_ROW_BYTES,
-    LIM_CACHE_BLOCK_SIZE,
-    AscendHiSparseFusedOps,
-    FusedPlan,
+from vllm_ascend.hisparse import fused_ops
+
+
+@pytest.fixture
+def runtime():
+    return SimpleNamespace(device=torch.device("cpu"), max_num_reqs=2, max_swap_rows=8)
+
+
+def test_fused_ops_load_before_capture_and_share_with_followers(monkeypatch, runtime):
+    namespace = SimpleNamespace()
+    monkeypatch.setattr(torch.ops, "_C_ascend", namespace, raising=False)
+    imports = []
+
+    def register(name):
+        imports.append(name)
+        namespace.hisparse_fused_quant_lightning_indexer_manage = object()
+        namespace.hisparse_fused_scatter_copy_quant_sparse_flash_attention = object()
+        namespace.hisparse_c8_host_view = object()
+
+    monkeypatch.setattr(fused_ops.importlib, "import_module", register)
+    leader = fused_ops.create_fused_ops(runtime=runtime, leader_ops=None)
+    assert leader._native is namespace
+    follower = fused_ops.create_fused_ops(runtime=runtime, leader_ops=SimpleNamespace(fused=leader))
+    assert follower is leader
+    assert follower._load_native() is namespace
+    assert imports == ["vllm_ascend._hisparse_C"]
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "hisparse_fused_quant_lightning_indexer_manage",
+        "hisparse_c8_host_view",
+        "hisparse_fused_scatter_copy_quant_sparse_flash_attention",
+    ],
 )
+def test_incomplete_registration_fails_at_bind(monkeypatch, runtime, missing):
+    # An older LIM on the same machine cannot satisfy the new C8 contract.
+    registered = {op: object() for op in fused_ops._REQUIRED_OPS if op != missing}
+    registered["fused_quant_lightning_indexer_manage"] = object()
+    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace(**registered), raising=False)
+    monkeypatch.setattr(fused_ops.importlib, "import_module", lambda name: None)
+    with pytest.raises(RuntimeError, match=missing):
+        fused_ops.create_fused_ops(runtime=runtime, leader_ops=None)
 
 
-class _Recorder:
-    """Stands in for an operator entry point; records the keyword call."""
+def test_missing_pipeline_preserves_loader_error(monkeypatch, runtime):
+    def missing(name):
+        raise ImportError("libvllm_hisparse_pipeline.so: cannot open shared object file")
 
-    def __init__(self):
-        self.calls = []
-
-    def __call__(self, **kwargs):
-        self.calls.append(kwargs)
-
-
-def _make_ops(v2: bool):
-    ops = AscendHiSparseFusedOps.__new__(AscendHiSparseFusedOps)
-    v1_copy_sfa = _Recorder()
-    ops._native = SimpleNamespace(
-        hisparse_fused_copy_sfa_c8=v1_copy_sfa,
-        hisparse_c8_host_view=lambda dram, address, device: torch.zeros(1),
-    )
-    ops.resident_null_block = 0
-    ops._copysfa_v2_requested = v2
-    ops._copysfa_v2 = None
-    ops._ensure_payload = lambda dtype: None
-    ops.copy_out = torch.zeros(4, 4, 1, 512)
-    ops.topk_src = torch.zeros(4, 1, 8, dtype=torch.int32)
-    ops.topk_dst = torch.zeros(4, 1, 8, dtype=torch.int32)
-    ops.topk_miss_counts = torch.zeros(4, dtype=torch.int32)
-    ops.miss_src = torch.zeros(2, 8, dtype=torch.int32)
-    ops.miss_dst = torch.zeros(2, 8, dtype=torch.int32)
-    ops.miss_counts = torch.zeros(2, dtype=torch.int32)
-    return ops, v1_copy_sfa
-
-
-def _make_inputs():
-    plan = FusedPlan(
-        num_decode_tokens=2,
-        num_prefill_tokens=0,
-        num_decodes=2,
-        block_size=LIM_CACHE_BLOCK_SIZE,
-        shared_rows=slice(0, 2),
-        num_valid_rows=torch.tensor([2], dtype=torch.int32),
-        pool_entries=torch.zeros(4, dtype=torch.int32),
-        is_first_fill=torch.zeros(2, dtype=torch.int32),
-        query_ends=torch.full((2,), 2, dtype=torch.int32),
-        seq_lens=torch.full((2,), LIM_CACHE_BLOCK_SIZE, dtype=torch.int32),
-        source_table=torch.zeros(2, 4, dtype=torch.int32),
-        resident_table=torch.zeros(2, 4, dtype=torch.int32),
-        hot_table=torch.zeros(2, 4, dtype=torch.int32),
-    )
-    cache = SimpleNamespace(
-        runtime=SimpleNamespace(
-            hot=SimpleNamespace(attention_cache=torch.zeros(1, C8_ROW_BYTES, dtype=torch.int8)),
-            host_cache=torch.zeros(LIM_CACHE_BLOCK_SIZE, C8_ROW_BYTES, dtype=torch.int8),
-            cache_ops=SimpleNamespace(
-                host_mapping=SimpleNamespace(address_of=lambda dram: 0),
-            ),
-        )
-    )
-    return plan, cache, torch.zeros(2, 1, 256), torch.zeros(2, 1, 256)
-
-
-def test_v2_keyword_contract_matches_v1(monkeypatch, tmp_path):
-    """The rewritten operator must receive exactly the v1 call, keys and values."""
-    vendor = tmp_path / "vendors" / "customize"
-    vendor.mkdir(parents=True)
-    v2_entry = _Recorder()
-    monkeypatch.setitem(
-        sys.modules,
-        _COPYSFA_V2_PACKAGE,
-        SimpleNamespace(vendor=str(vendor), hisparse_fused_scatter_copy_quant_sparse_flash_attention=v2_entry),
-    )
-    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", str(vendor))
-
-    ops_v1, v1_recorder = _make_ops(v2=False)
-    ops_v2, _ = _make_ops(v2=True)
-    plan, cache, query, query_rope = _make_inputs()
-
-    ops_v1.copy_sfa(plan, cache, query, query_rope, 0.125)
-    ops_v2.copy_sfa(plan, cache, query, query_rope, 0.125)
-
-    assert len(v1_recorder.calls) == 1
-    assert len(v2_entry.calls) == 1
-    v1_call, v2_call = v1_recorder.calls[0], v2_entry.calls[0]
-    assert set(v1_call) == set(v2_call)
-    for key, v1_value in v1_call.items():
-        v2_value = v2_call[key]
-        if isinstance(v1_value, torch.Tensor):
-            assert torch.equal(v1_value, v2_value), key
-        else:
-            assert v1_value == v2_value, key
-
-
-def test_v2_loader_rejects_import_time_opp(monkeypatch, tmp_path):
-    """A vendor dir appended after process start cannot be seen by CANN's
-    tiling scan; the loader must fail fast instead of deferring EZ1008."""
-    vendor = tmp_path / "appended"
-    vendor.mkdir()
-    monkeypatch.setitem(
-        sys.modules,
-        _COPYSFA_V2_PACKAGE,
-        SimpleNamespace(vendor=str(vendor), hisparse_fused_scatter_copy_quant_sparse_flash_attention=_Recorder()),
-    )
-    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", str(tmp_path / "elsewhere"))
-
-    ops, _ = _make_ops(v2=True)
-    with pytest.raises(RuntimeError, match="ASCEND_CUSTOM_OPP_PATH"):
-        ops._load_copysfa_v2()
-
-
-def test_switch_source(monkeypatch):
-    monkeypatch.delenv("VLLM_ASCEND_HISPARSE_COPYSFA_V2", raising=False)
-    assert fused_ops._copysfa_v2_requested() is False
-    monkeypatch.setenv("VLLM_ASCEND_HISPARSE_COPYSFA_V2", "1")
-    assert fused_ops._copysfa_v2_requested() is True
-    monkeypatch.setenv("VLLM_ASCEND_HISPARSE_COPYSFA_V2", "false")
-    assert fused_ops._copysfa_v2_requested() is False
+    monkeypatch.setattr(fused_ops.importlib, "import_module", missing)
+    with pytest.raises(RuntimeError, match=r"Rebuild vllm-ascend.*libvllm_hisparse_pipeline[.]so"):
+        fused_ops.create_fused_ops(runtime=runtime, leader_ops=None)

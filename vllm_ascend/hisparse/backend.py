@@ -116,11 +116,13 @@ class AscendHiSparseBackend(HiSparseBackend):
         if config is not None:
             validate_hisparse_pd_order(config)
         install()
+        # Both DMA and fused HiSparse use the bundled custom_transformer OPP.
+        # The Torch adapters resolve their ACLNN search paths at import time.
+        bootstrap_custom_op_env()
         if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
             # A5 disables the global custom-op selection policy. HiSparse still
             # needs its explicit DMA dependency; load the extension lazily here
             # without changing that policy for unrelated model operators.
-            bootstrap_custom_op_env()
             try:
                 importlib.import_module("vllm_ascend.vllm_ascend_C")
             except ImportError as error:

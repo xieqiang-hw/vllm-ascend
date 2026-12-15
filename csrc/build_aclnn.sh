@@ -179,6 +179,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
         "hisparse_resolve_residency"
+        "nanovllm_hisparse_fused_quant_lightning_indexer_manage"
+        "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
         "fused_sparse_attention_overlap"
         "fused_lightning_indexer_manage"
         "fused_quant_lightning_indexer_manage"
@@ -222,6 +224,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
         "hisparse_resolve_residency"
+        "nanovllm_hisparse_fused_quant_lightning_indexer_manage"
+        "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")

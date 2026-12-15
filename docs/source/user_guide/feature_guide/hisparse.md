@@ -100,6 +100,33 @@ On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake conne
 on both endpoints to push each layer from Prefill as it becomes ready, and use the
 [D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
 
+#### Fused C8 decode on A3 and A5
+
+The standard custom-kernel build includes HiSparse LIM and Copy-SFA v2 on
+A3 (INT8 KV and indexer) and 950PR&950DT (FP8 KV and indexer). Build on the
+target platform with the CANN environment loaded. The 950 build uses
+`bisheng` for the optimized BF16, 64-head pipeline.
+
+```bash
+# From the vllm-ascend checkout
+python -m pip install -v --no-deps --no-build-isolation -e .
+export VLLM_ASCEND_HISPARSE_FUSED=1
+```
+
+Start the server with the matching C8 options above. The switch is off by
+default. When enabled, decode uses the bundled Copy-SFA v2 implementation.
+The previous `VLLM_ASCEND_HISPARSE_COPYSFA_V2` selector has no effect.
+No separate LIM or Copy-SFA installation, Python path, or vendor path is
+needed. The extensions use the existing `custom_transformer` operator package.
+The configuration for Host-memory mapping on A3 still applies.
+
+Check the worker log for `loaded bundled C8 LIM and Copy-SFA v2` to verify
+registration. To verify execution, inspect a decode trace for
+`NanovllmHisparseFusedQuantLightningIndexerManage` and
+`HisparseFusedScatterCopyQuantSparseFlashAttention`. The 950 direct-launch
+kernel name ends in `Kernel`. Registration alone does not show whether the
+batch entered fused decode or had any Host-cache misses.
+
 #### Prefill DCP with HiSparse on Decode
 
 Use P/D Pull mode (`use_layerwise` unset or `false`, with `"transfer_backend": "memfabric"` on
