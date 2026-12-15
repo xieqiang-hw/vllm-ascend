@@ -12,7 +12,7 @@ fingerprint, sequence monotonicity), the table alignment (stale hot rows, HMA
 page stride, unbound and padded rows, one width for the three tables), the
 pool rows and the valid-row count, on CPU, without the fused kernels.
 
-The kernel-call tests replace ``torch.ops.nanovllm_dsa`` with a recording
+The kernel-call tests replace ``torch.ops._C_ascend`` with a recording
 stand-in and pin what the glue hands the delivered LIM / Copy-SFA kernels.
 """
 
@@ -22,7 +22,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.hisparse import fused_ops
 from vllm_ascend.hisparse.fused_ops import LIM_UNION_ROWS, AscendHiSparseFusedOps
 
 BLOCK = 128
@@ -275,7 +274,7 @@ def test_hma_page_stride_scales_device_tables():
 
 
 class _KernelStub:
-    """Stands in for ``torch.ops.nanovllm_dsa`` and records what the glue passes."""
+    """Stands in for ``torch.ops._C_ascend`` and records what the glue passes."""
 
     def __init__(self):
         self.lim = None
@@ -283,14 +282,14 @@ class _KernelStub:
         self.copy_sfa = None
         self.host_tensor = torch.empty(0, dtype=torch.int8)
 
-    def fused_quant_lightning_indexer_manage(self, **kwargs):
+    def hisparse_fused_quant_lightning_indexer_manage(self, **kwargs):
         self.lim = kwargs
 
     def hisparse_c8_host_view(self, host, address, device):
         self.host_view = (host, address, device)
         return self.host_tensor
 
-    def hisparse_fused_copy_sfa_c8(self, **kwargs):
+    def hisparse_fused_scatter_copy_quant_sparse_flash_attention(self, **kwargs):
         self.copy_sfa = kwargs
 
 
@@ -315,17 +314,18 @@ def _use_c8_caches(cache):
 
 
 def _call_lim(ops, cache, leader, scale_dtype=torch.float16, dtype=torch.int8):
+    heads = 64 if dtype == torch.float8_e4m3fn else 32
     plan = ops.plan_for_batch(cache, leader, _make_metadata([2], [256]))
     ops._lim_decode(
         plan,
         cache,
-        torch.zeros(2, 4, 128, dtype=torch.uint8).view(dtype),
-        torch.zeros(2, 4, dtype=torch.bfloat16),
-        _make_c8_indexer(4, scale_dtype, dtype),
+        torch.zeros(2, heads, 128, dtype=torch.uint8).view(dtype),
+        torch.zeros(2, heads, dtype=torch.bfloat16),
+        _make_c8_indexer(heads, scale_dtype, dtype),
         # Wider than every KV-side table: the pool must follow this width.
         SimpleNamespace(block_table=torch.zeros(ops.max_num_reqs, 20, dtype=torch.int32)),
         # The indexer may hand over an FP32 query scale.
-        torch.zeros(2, 4, dtype=torch.float32),
+        torch.zeros(2, heads, dtype=torch.float32),
     )
     return plan
 
@@ -342,7 +342,7 @@ def test_lim_call_passes_the_kernel_contract(dtype, scale_dtype):
     assert call["kv_block_size"] == BLOCK
     assert call["query_dequant_scale"].dtype == scale_dtype
     assert call["index_key_dequant_scale"].dtype == scale_dtype
-    assert call["index_key_dequant_scale"].stride(0) == (BLOCK + 16 if dtype == torch.float8_e4m3fn else BLOCK)
+    assert call["index_key_dequant_scale"].stride(0) == BLOCK + 16
     assert call["index_key_dequant_scale"].shape == (2, BLOCK, 1)
     # LIM writes the union lists two-dimensional, out of the [B, 1, 32768] buffer.
     assert call["miss_src_ids"].shape == (1, LIM_UNION_ROWS)
@@ -398,26 +398,6 @@ def test_copy_sfa_call_passes_the_kernel_contract():
     assert call["scale_value"] == 0.125
     # The kernel takes the Resident null marker separately from LIM's.
     assert call["resident_block_null_value"] == RESIDENT_NULL_BLOCK
-
-
-def test_kernel_package_is_imported_once(monkeypatch):
-    namespace = SimpleNamespace()
-    monkeypatch.setattr(torch.ops, "nanovllm_dsa", namespace, raising=False)
-    ops = _make_ops()
-
-    def missing(name):
-        raise ImportError(name)
-
-    monkeypatch.setattr(fused_ops.importlib, "import_module", missing)
-    with pytest.raises(RuntimeError, match="kernel package"):
-        ops._load_native()
-
-    def registers(name):
-        for op_name in ("fused_quant_lightning_indexer_manage", "hisparse_fused_copy_sfa_c8", "hisparse_c8_host_view"):
-            setattr(namespace, op_name, lambda **kwargs: None)
-
-    monkeypatch.setattr(fused_ops.importlib, "import_module", registers)
-    assert ops._load_native() is namespace
 
 
 def test_block_table_width_is_fixed_after_binding():
