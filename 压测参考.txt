@@ -1,0 +1,65 @@
+
+
+// 安装aisbench
+1. git clone https://github.com/AISBench/benchmark.git
+2. cd benchmark
+3. pip3 install -e ./ --use-pep517 -i https://repo.huaweicloud.com/repository/pypi/simple --trusted-host repo.huaweicloud.com
+4. git clone https://github.com/rayn-zzz/aisbench_auto_tools_prefix.git
+5. cd aisbench_auto_tools_prefix
+6. vi config.py
+7. 跑压测命令
+
+
+
+
+vllm serve "$MODEL" \
+    --host 0.0.0.0 \
+    --port 18090 \
+    --served-model-name glm-5 \
+    --data-parallel-size 16 \
+    --data-parallel-address "$local_ip" \
+    --data-parallel-rpc-port 16980 \
+    --tensor-parallel-size 1 \
+    --pipeline-parallel-size 1 \
+    --enable-expert-parallel \
+    --enable-chunked-prefill \
+    --no-enable-prefix-caching \
+    --block-size 128 \
+    --max-model-len "$MAX_MODEL_LEN" \
+    --max-num-batched-tokens 8192 \
+    --max-num-seqs "$MAX_NUM_SEQS" \
+    --seed 1024 \
+    --trust-remote-code \
+    --gpu-memory-utilization 0.95 \
+    --tool-call-parser glm47 \
+    --reasoning-parser glm45 \
+    --enable-auto-tool-choice \
+    --aggregate-engine-logging \
+    --safetensors-load-strategy prefetch \
+    --quantization ascend \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --scheduler-reserve-full-isl \
+    --kv-cache-dtype int8 \
+    --attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"eager_host_mirror":true}}' \
+    --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":48}}' \
+    --speculative-config \
+    '{
+        "method": "mtp",
+        "num_speculative_tokens": 3,
+        "enforce_eager": true
+    }' \
+    --profiler-config '{
+        "profiler": "torch",
+        "torch_profiler_dir": "/mnt/share/w00882499/log/hisparse-vs-offload-final/profile/hisparse",
+        "torch_profiler_with_stack": false,
+        "torch_profiler_with_memory": false,
+        "torch_profiler_record_shapes": false
+    }' \
+    2>&1 | tee "$LOGFILE"
+
+
+
+
+
+// 128k输入，2k输出
+python aisbench_test.py --input_len 131072 --output_len 2048 --data_num 32 --concurrency 16 --dataset_type prefix_cache --repeat_rate 0.99 --prefix_test --seed 1234

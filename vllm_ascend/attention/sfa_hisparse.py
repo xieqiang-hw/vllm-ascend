@@ -109,9 +109,6 @@ class AscendHiSparsePrefillStagingPlan(HiSparsePrefillStagingPlan):
             super().ensure_gpu_sources(resident_state_rows, state_indices, resident_block_size)
 
 
-_neg_capacity_logged = False
-
-
 def build_hisparse_prefill_staging_plan(
     block_table: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -216,14 +213,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             # log the anomaly once instead of crashing the rank.
             valid_lens = prefill_lens[: metadata.num_prefills]
             if bool((valid_lens < 0).any()):
-                if not _neg_capacity_logged:
-                    _neg_capacity_logged = True
-                    logger.error(
-                        "[hisparse] negative prefill seq_lens num_decodes=%s num_prefills=%s seq_lens_cpu=%s",
-                        metadata.num_decodes,
-                        metadata.num_prefills,
-                        seq_lens_cpu.tolist()[:80],
-                    )
+                logger.warning_once("HiSparse clamped negative prefill sequence lengths to zero")
                 valid_lens = valid_lens.clamp_min(0)
             capacity = int(((valid_lens + metadata.block_size - 1) // metadata.block_size).sum())
             metadata.prefill = AscendHiSparsePrefillMetadata(
@@ -323,10 +313,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
             num_heads=self.num_heads,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
-            dtype=self.hisparse_cache.runtime.kv_dtype,
+            dtype=self.vllm_config.model_config.dtype,
         )
         cache = self.hisparse_cache
-        if cache.block_table is not None and cache.source_block_table is not None:
+        if (
+            cache.block_table is not None
+            and cache.source_block_table is not None
+            and cache.runtime.hot_block_table is not None
+        ):
             # Fixed table geometry once bound; allocate before graph capture.
             ops.bind_block_tables(
                 cache.block_table.shape[1],

@@ -60,6 +60,27 @@ def test_all_empty_components_are_noop(zeroer_factory, container):
     zeroer.warmup(4)
 
 
+@pytest.mark.parametrize("kernel_block_stride", [0, 3])
+def test_hisparse_indexer_zeroer_maps_logical_pages_once(zeroer_factory, kernel_block_stride):
+    cls, parent = zeroer_factory
+    # Indexer owns pages 0, 3 and 6. The intervening pages belong to other layers.
+    dense = torch.ones(7, 1, 1, 4)
+    layer = SimpleNamespace(kv_cache=(dense,), hisparse_block_stride=3)
+    group = _group(["indexer"])
+    group.kernel_block_stride = kernel_block_stride
+    cls(torch.device("cpu"), [group], [1], {"indexer": layer}, num_blocks=3)
+
+    args = parent.call_args.kwargs
+    cache = args["static_forward_context"]["indexer"].kv_cache
+    # Core applies its own stride when the group already describes the packed layout.
+    core_stride = args["attn_groups_iter"][0].kernel_block_stride or 1
+    pages = cache[::core_stride]
+    assert pages.shape[0] == 3
+    pages[1].zero_()
+    assert dense[:, 0, 0, 0].tolist() == [1, 1, 1, 0, 1, 1, 1]
+    assert layer.kv_cache[0] is dense
+
+
 def test_mixed_cache_zeroing_skips_only_mxfp8_static_v_scales(zeroer_factory):
     cls, parent = zeroer_factory
     context = {
@@ -137,5 +158,6 @@ def _group(names):
         kv_cache_spec: object
         layer_names: list[str]
         kv_cache_group_id: int
+        kernel_block_stride: int = 0
 
     return Group(object(), names, 0)

@@ -10,11 +10,11 @@ import torch
 
 import vllm_ascend.hisparse.fused_ops as fused_ops
 from vllm_ascend.hisparse.fused_ops import (
+    _COPYSFA_V2_PACKAGE,
     C8_ROW_BYTES,
     LIM_CACHE_BLOCK_SIZE,
     AscendHiSparseFusedOps,
     FusedPlan,
-    _COPYSFA_V2_PACKAGE,
 )
 
 
@@ -83,7 +83,9 @@ def test_v2_keyword_contract_matches_v1(monkeypatch, tmp_path):
     vendor.mkdir(parents=True)
     v2_entry = _Recorder()
     monkeypatch.setitem(
-        sys.modules, _COPYSFA_V2_PACKAGE, SimpleNamespace(vendor=str(vendor), hisparse_fused_scatter_copy_quant_sparse_flash_attention=v2_entry)
+        sys.modules,
+        _COPYSFA_V2_PACKAGE,
+        SimpleNamespace(vendor=str(vendor), hisparse_fused_scatter_copy_quant_sparse_flash_attention=v2_entry),
     )
     monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", str(vendor))
 

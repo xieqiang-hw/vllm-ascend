@@ -59,6 +59,14 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                     continue
                 layer_obj = static_forward_context[layer_name]
                 kv_cache = layer_obj.kv_cache
+                if getattr(layer_obj, "hisparse_block_stride", 1) > 1 and not group.kernel_block_stride:
+                    from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views
+
+                    # Only the zeroer needs logical pages. Attention keeps the dense Indexer view.
+                    kv_cache = hisparse_indexer_transfer_views(kv_cache, layer_obj)
+                    assert kv_cache[0].shape[0] == num_blocks, (
+                        f"{layer_name}: expected {num_blocks} HiSparse logical pages, got {kv_cache[0].shape[0]}"
+                    )
                 layer_dtype = getattr(layer_obj, "kv_cache_dtype", None) or cache_dtype
                 if layer_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
                     kv_cache = kv_cache[:3]
