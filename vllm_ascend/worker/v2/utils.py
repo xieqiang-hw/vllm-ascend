@@ -47,7 +47,16 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 if layer_name in runner_only_attn_layers:
                     continue
                 layer_obj = static_forward_context[layer_name]
-                layer_caches[layer_name] = layer_obj.kv_cache
+                kv_cache = layer_obj.kv_cache
+                if getattr(layer_obj, "hisparse_block_stride", 1) > 1 and not group.kernel_block_stride:
+                    from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views
+
+                    # Only the zeroer needs logical pages. Attention keeps the dense Indexer view.
+                    kv_cache = hisparse_indexer_transfer_views(kv_cache, layer_obj)
+                    assert kv_cache[0].shape[0] == num_blocks, (
+                        f"{layer_name}: expected {num_blocks} HiSparse logical pages, got {kv_cache[0].shape[0]}"
+                    )
+                layer_caches[layer_name] = kv_cache
                 excluded_cache_components.update(
                     (layer_name, i) for i in getattr(layer_obj, "static_kv_cache_components", ())
                 )

@@ -16,6 +16,7 @@ The kernel-call tests replace ``torch.ops.nanovllm_dsa`` with a recording
 stand-in and pin what the glue hands the delivered LIM / Copy-SFA kernels.
 """
 
+from copy import copy
 from types import SimpleNamespace
 
 import pytest
@@ -136,6 +137,21 @@ def test_steady_state_is_incremental():
     ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [257]))
     assert plan.is_first_fill[0] == 0
+
+
+def test_follower_reuses_leader_fill_flag():
+    ops = _make_ops()
+    _, leader = _make_handles()
+    leader.runtime.request_state_indices[0] = 0
+    _offload_page(leader, 0, 0)
+    follower = copy(leader)
+    follower.runtime = copy(leader.runtime)
+    follower.runtime.is_group_leader = False
+    for length, fill in [(256, 1), (260, 0)]:
+        metadata = _make_metadata([4], [length])
+        ops.plan_for_batch(leader, leader, metadata)
+        plan = ops.plan_for_batch(follower, leader, metadata)
+        assert plan.is_first_fill.tolist() == [fill]
 
 
 def test_sequence_rewind_fills_from_scratch():
@@ -278,15 +294,15 @@ class _KernelStub:
         self.copy_sfa = kwargs
 
 
-def _make_c8_indexer(heads, scale_dtype=torch.float16):
-    """An INT8 C8 Lightning Indexer over two 128-token index blocks."""
+def _make_c8_indexer(heads, scale_dtype=torch.float16, dtype=torch.int8):
+    """Two 128-token index blocks with padding between the scale pages."""
     return SimpleNamespace(
         n_head=heads,
         enable_sparse_li_c8=True,
         k_cache=SimpleNamespace(
             kv_cache=[
-                torch.zeros(2 * BLOCK, 1, 128, dtype=torch.int8),
-                torch.zeros(2 * BLOCK, 1, dtype=scale_dtype),
+                torch.zeros(2 * BLOCK, 1, 128, dtype=torch.uint8).view(dtype),
+                torch.zeros(2, BLOCK + 16, 1, 1, dtype=scale_dtype)[:, :BLOCK],
             ]
         ),
     )
@@ -298,14 +314,14 @@ def _use_c8_caches(cache):
     cache.runtime.cache_ops = SimpleNamespace(host_mapping=SimpleNamespace(address_of=lambda view: view.data_ptr()))
 
 
-def _call_lim(ops, cache, leader, scale_dtype=torch.float16):
+def _call_lim(ops, cache, leader, scale_dtype=torch.float16, dtype=torch.int8):
     plan = ops.plan_for_batch(cache, leader, _make_metadata([2], [256]))
     ops._lim_decode(
         plan,
         cache,
-        torch.zeros(2, 4, 128, dtype=torch.int8),
+        torch.zeros(2, 4, 128, dtype=torch.uint8).view(dtype),
         torch.zeros(2, 4, dtype=torch.bfloat16),
-        _make_c8_indexer(4, scale_dtype),
+        _make_c8_indexer(4, scale_dtype, dtype),
         # Wider than every KV-side table: the pool must follow this width.
         SimpleNamespace(block_table=torch.zeros(ops.max_num_reqs, 20, dtype=torch.int32)),
         # The indexer may hand over an FP32 query scale.
@@ -314,17 +330,19 @@ def _call_lim(ops, cache, leader, scale_dtype=torch.float16):
     return plan
 
 
-def test_lim_call_passes_the_kernel_contract():
+@pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
+def test_lim_call_passes_the_kernel_contract(dtype, scale_dtype):
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     stub = ops._native = _KernelStub()
-    _call_lim(ops, cache, leader)
+    _call_lim(ops, cache, leader, scale_dtype, dtype)
     call = stub.lim
     assert call["resident_hot_block_null_value"] == RESIDENT_NULL_BLOCK
     assert call["kv_block_size"] == BLOCK
-    assert call["query_dequant_scale"].dtype == torch.float16
-    assert call["index_key_dequant_scale"].dtype == torch.float16
+    assert call["query_dequant_scale"].dtype == scale_dtype
+    assert call["index_key_dequant_scale"].dtype == scale_dtype
+    assert call["index_key_dequant_scale"].stride(0) == (BLOCK + 16 if dtype == torch.float8_e4m3fn else BLOCK)
     assert call["index_key_dequant_scale"].shape == (2, BLOCK, 1)
     # LIM writes the union lists two-dimensional, out of the [B, 1, 32768] buffer.
     assert call["miss_src_ids"].shape == (1, LIM_UNION_ROWS)
@@ -337,13 +355,16 @@ def test_lim_call_passes_the_kernel_contract():
     assert int(ops.cache_slots[0, 0]) == -(2**31)
 
 
-def test_lim_rejects_non_fp16_key_scales():
+@pytest.mark.parametrize(
+    "dtype,scale_dtype,expected", [(torch.int8, torch.float32, "FP16"), (torch.float8_e4m3fn, torch.float16, "FP32")]
+)
+def test_lim_rejects_mismatched_key_scales(dtype, scale_dtype, expected):
     ops = _make_ops()
     cache, leader = _make_handles()
     cache.runtime.request_state_indices[0] = 0
     ops._native = _KernelStub()
-    with pytest.raises(ValueError, match="FP16 index key scales"):
-        _call_lim(ops, cache, leader, scale_dtype=torch.float32)
+    with pytest.raises(ValueError, match=f"{expected} index key scales"):
+        _call_lim(ops, cache, leader, scale_dtype, dtype)
 
 
 def test_copy_sfa_call_passes_the_kernel_contract():

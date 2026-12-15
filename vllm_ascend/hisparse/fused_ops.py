@@ -247,7 +247,7 @@ class AscendHiSparseFusedOps:
         if self.num_heads is not None and self.num_heads != num_heads:
             raise RuntimeError("HiSparse fused ops head count changed after configuration")
         self.num_heads, self.kv_lora_rank, self.qk_rope_head_dim = num_heads, kv_lora_rank, qk_rope_head_dim
-        if dtype is not None:
+        if dtype is not None and self.copy_out is None:
             self._ensure_payload(dtype)
 
     def _ensure_payload(self, dtype: torch.dtype) -> None:
@@ -442,20 +442,20 @@ class AscendHiSparseFusedOps:
         # would not trip it; Core never hands back a page it just freed within a
         # step, so this holds today. A Core hot-region generation counter would
         # make it airtight if that ever changes.
-        hot_fp = (hot[:, :hot_pages].sum(dim=1, dtype=torch.int64) + 1) * has_hot
-        seen = self._seen_state.index_select(0, state_rows_i64)
-        last_hot_fp = self._last_hot_fp.index_select(0, state_rows_i64)
-        last_seq = self._last_seq.index_select(0, state_rows_i64)
-        ready = active_valid & (seen >= 0) & (last_hot_fp == hot_fp) & (last_seq <= seq_lens)
-        self.is_first_fill[:num_decodes].copy_((active_valid & ~ready).to(torch.int32))
-        # Publish the rows whose LIM call advances the kernel's history: mark
-        # them seen and refresh their fingerprints. The other rows go to the
-        # scratch slot so state rows are written exactly once.
-        scratch = torch.full_like(state_rows_i64, self.max_num_reqs)
-        index = torch.where(active_valid, state_rows_i64, scratch)
-        self._seen_state.scatter_(0, index, torch.where(active_valid, state_rows.to(torch.int32), seen))
-        self._last_hot_fp.scatter_(0, index, torch.where(active_valid, hot_fp, last_hot_fp))
-        self._last_seq.scatter_(0, index, torch.where(active_valid, seq_lens, last_seq))
+        # LIM runs once per group. Followers must see the leader's fill flag
+        # even though its history already reflects this step.
+        if cache.runtime.is_group_leader:
+            hot_fp = (hot[:, :hot_pages].sum(dim=1, dtype=torch.int64) + 1) * has_hot
+            seen = self._seen_state.index_select(0, state_rows_i64)
+            last_hot_fp = self._last_hot_fp.index_select(0, state_rows_i64)
+            last_seq = self._last_seq.index_select(0, state_rows_i64)
+            ready = active_valid & (seen >= 0) & (last_hot_fp == hot_fp) & (last_seq <= seq_lens)
+            self.is_first_fill[:num_decodes].copy_((active_valid & ~ready).to(torch.int32))
+            scratch = torch.full_like(state_rows_i64, self.max_num_reqs)
+            index = torch.where(active_valid, state_rows_i64, scratch)
+            self._seen_state.scatter_(0, index, torch.where(active_valid, state_rows.to(torch.int32), seen))
+            self._last_hot_fp.scatter_(0, index, torch.where(active_valid, hot_fp, last_hot_fp))
+            self._last_seq.scatter_(0, index, torch.where(active_valid, seq_lens, last_seq))
         return FusedPlan(
             num_decode_tokens=num_decode,
             num_prefill_tokens=num_prefill,
@@ -543,10 +543,8 @@ class AscendHiSparseFusedOps:
         query_scale: torch.Tensor | None,
     ) -> torch.Tensor:
         """Run the fused LIM on the decode prefix."""
-        # The delivered LIM is the INT8 C8 variant: int8 query and keys, bf16
-        # weights, fp16 dequant scales.
         if not indexer.enable_sparse_li_c8:
-            raise ValueError("Ascend HiSparse fused LIM requires the INT8 C8 Lightning Indexer")
+            raise ValueError("Ascend HiSparse fused LIM requires the C8 Lightning Indexer")
         assert query_scale is not None, "C8 LIM requires query_dequant_scale from the indexer"
         native = self._load_native()
         tokens, rows = plan.num_decode_tokens, plan.shared_rows
@@ -556,11 +554,23 @@ class AscendHiSparseFusedOps:
         key_scale = indexer.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
         if key_scale.dim() == 4:
             key_scale = key_scale.squeeze(2)
-        key_scale = key_scale.reshape(index_cache.shape[0], LIM_CACHE_BLOCK_SIZE, 1).contiguous()
-        if key_scale.dtype != torch.float16:
-            raise ValueError(f"Ascend HiSparse native fused LIM requires FP16 index key scales, got {key_scale.dtype}")
-        # The indexer may still hold the query scale in FP32 (deferred cast).
-        query_scale = query_scale.view(-1, n_head)[:tokens].to(torch.float16).contiguous()
+        if query.dtype != index_cache.dtype or index_cache.dtype not in (torch.int8, torch.float8_e4m3fn):
+            raise ValueError(
+                f"LIM requires matching C8 query and key dtypes, got {query.dtype} and {index_cache.dtype}"
+            )
+        # A5 accepts a padded physical page stride. Materializing the entire
+        # scale cache at every decode step would also pin it in graph memory.
+        key_scale = key_scale.view(index_cache.shape[0], LIM_CACHE_BLOCK_SIZE, 1)
+        fp8 = index_cache.dtype == torch.float8_e4m3fn
+        scale_dtype = torch.float32 if fp8 else torch.float16
+        if key_scale.dtype != scale_dtype:
+            expected = "FP32" if fp8 else "FP16"
+            raise ValueError(
+                f"Ascend HiSparse native fused LIM requires {expected} index key scales, got {key_scale.dtype}"
+            )
+        if not fp8:
+            key_scale = key_scale.contiguous()
+        query_scale = query_scale.view(-1, n_head)[:tokens].to(scale_dtype).contiguous()
         index_table = indexer_metadata.block_table[: plan.num_decodes].contiguous()
         lim_args = dict(
             index_weights=weights[:tokens].contiguous(),
@@ -598,15 +608,15 @@ class AscendHiSparseFusedOps:
             hits = [
                 (name, tuple(value.shape), tuple(value.stride()))
                 for name, value in lim_args.items()
-                if isinstance(value, torch.Tensor)
-                and not value.is_contiguous()
-                and name not in stride_tolerated
+                if isinstance(value, torch.Tensor) and not value.is_contiguous() and name not in stride_tolerated
             ]
             if hits:
                 for name, shape, stride in hits:
                     logger.debug(
                         "[hisparse] LIM non-contiguous arg %s shape=%s stride=%s",
-                        name, shape, stride,
+                        name,
+                        shape,
+                        stride,
                     )
                 self._noncontig_logged = True
         if not self._first_call_logged:
@@ -692,7 +702,7 @@ class AscendHiSparseFusedOps:
         if self._copysfa_v2 is None:
             preset = {
                 os.path.realpath(part)
-                for part in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(":")
+                for part in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
                 if part
             }
             module = importlib.import_module(_COPYSFA_V2_PACKAGE)
