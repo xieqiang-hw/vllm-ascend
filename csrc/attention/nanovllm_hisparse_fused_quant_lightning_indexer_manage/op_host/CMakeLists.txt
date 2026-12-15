@@ -8,11 +8,7 @@ set(lim_op nanovllm_hisparse_fused_quant_lightning_indexer_manage)
 if (BUILD_OPEN_PROJECT)
     target_sources(op_host_aclnnInner PRIVATE ${lim_op}_def.cpp)
     if ("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
-        # opbuild compiles the same definition in two targets in the parent
-        # project. Both must see the FP8 schema before generating ACLNN.
-        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/${lim_op}_def.cpp"
-            TARGET_DIRECTORY op_host_aclnnInner
-            APPEND PROPERTY COMPILE_DEFINITIONS NANOVLLM_LIM_ARCH35)
+        target_compile_definitions(op_host_aclnnInner PRIVATE NANOVLLM_LIM_ARCH35)
     endif()
 endif()
 
