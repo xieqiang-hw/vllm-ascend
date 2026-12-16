@@ -49,6 +49,7 @@ from vllm.logger import logger
 from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle
@@ -268,6 +269,7 @@ class AscendHiSparseFusedOps:
         num_reqs = attn_metadata.num_reqs
         num_decodes = attn_metadata.num_decodes
         num_prefills = attn_metadata.num_prefills
+        source_block_table = cache.source_block_table if vllm_version_is("0.35.0") else cache.host_block_table
         if (
             num_decode <= 0
             or num_prefill < 0
@@ -278,7 +280,7 @@ class AscendHiSparseFusedOps:
             or attn_metadata.req_id_per_token is None
             or attn_metadata.query_start_loc is None
             or cache.block_table is None
-            or cache.source_block_table is None
+            or source_block_table is None
             or runtime.hot_block_table is None
             or runtime.request_state_indices is None
             # PCP shards the prefill query rows across ranks; the ordinary
@@ -331,7 +333,7 @@ class AscendHiSparseFusedOps:
         state_rows = raw_state_rows.clamp_min(0)
         state_rows_i64 = state_rows.to(torch.long)
         tables = self._block_table_buffer(
-            cache.block_table.shape[1], cache.source_block_table.shape[1], runtime.hot_block_table.shape[1]
+            cache.block_table.shape[1], source_block_table.shape[1], runtime.hot_block_table.shape[1]
         )
         source = tables[_SOURCE_TABLE, :num_decodes]
         resident = tables[_RESIDENT_TABLE, :num_decodes]
@@ -342,10 +344,10 @@ class AscendHiSparseFusedOps:
         source.fill_(self.resident_null_block)
         resident.fill_(self.resident_null_block)
         hot.fill_(self.resident_null_block)
-        source_pages = cache.source_block_table.shape[1]
+        source_pages = source_block_table.shape[1]
         resident_pages = cache.block_table.shape[1]
         hot_pages = runtime.hot_block_table.shape[1]
-        source[:, :source_pages].copy_(cache.source_block_table[:num_decodes])
+        source[:, :source_pages].copy_(source_block_table[:num_decodes])
         resident[:, :resident_pages].copy_(cache.block_table.index_select(0, state_rows))
         hot[:, :hot_pages].copy_(runtime.hot_block_table[:num_decodes])
         if page_stride > 1:
