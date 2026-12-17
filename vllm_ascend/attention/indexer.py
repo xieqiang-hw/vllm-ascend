@@ -66,6 +66,7 @@ from vllm_ascend.utils import (
     _round_up,
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
+    is_mtp_layer,
     is_pd_decode_recompute_scheduler_enabled,
     vllm_version_is,
 )
@@ -451,11 +452,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.qk_rope_head_dim = getattr(getattr(vllm_indexer, "config", None), "index_rope_dim", qk_rope_head_dim)
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
+        vllm_config = get_current_vllm_config()
+        self.enable_sparse_li_c8 = self._uses_c8_cache(vllm_config)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
-                get_current_vllm_config().attention_config.indexer_kv_dtype,
-                get_current_vllm_config().model_config,
+                vllm_config.attention_config.indexer_kv_dtype,
+                vllm_config.model_config,
             )
             if self.c8_k_cache_dtype == torch.float8_e4m3fn:
                 self.c8_k_scale_cache_dtype = torch.float32
@@ -467,7 +469,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
-        vllm_config = get_current_vllm_config()
         if vllm_version_is("0.34.0"):
             source = self.k_cache.get_kv_cache_spec(vllm_config)
         else:
@@ -530,6 +531,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
+
+    def _uses_c8_cache(self, vllm_config: VllmConfig) -> bool:
+        return get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -1377,6 +1381,35 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
     @staticmethod
     def get_builder_cls():
         return AscendHiSparseIndexerMetadataBuilder
+
+    def _uses_c8_cache(self, vllm_config: VllmConfig) -> bool:
+        if super()._uses_c8_cache(vllm_config):
+            return True
+
+        speculative_config = vllm_config.speculative_config
+        target_config = getattr(speculative_config, "target_model_config", None) or vllm_config.model_config
+        hf_config = target_config.hf_config
+        if (
+            vllm_config.attention_config.indexer_kv_dtype != "fp8"
+            or hf_config.model_type != "glm_moe_dsa"
+            or getattr(speculative_config, "method", None) != "mtp"
+            or self.head_dim != 128
+            or not is_mtp_layer(hf_config, self.k_cache.prefix)
+            or not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
+        ):
+            return False
+
+        # A draft checkpoint can omit cache quantization metadata even though
+        # the user selected FP8. Reuse the C8 writer and reader in that case.
+        # A dense draft Indexer would impose its whole-page alignment on the
+        # shared Hot/Resident pool. Honor explicit per-layer cache overrides.
+        cache_quant_key = self.k_cache.prefix.removesuffix(".k_cache") + ".quant_type"
+        description = getattr(vllm_config.quant_config, "quant_description", None)
+        return not isinstance(description, dict) or not any(
+            isinstance(key, str)
+            and (key == cache_quant_key or key.endswith(f".{cache_quant_key}") or cache_quant_key.endswith(f".{key}"))
+            for key in description
+        )
 
     def write_cache(
         self,
