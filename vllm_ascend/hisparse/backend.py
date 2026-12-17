@@ -191,12 +191,19 @@ class AscendHiSparseBackend(HiSparseBackend):
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
         ops.fused = None
-        from vllm_ascend.hisparse.fused_ops import create_fused_ops, fused_ops_enabled
+        from vllm_ascend.hisparse.fused_ops import LimValidation, create_fused_ops, fused_ops_enabled
 
         if fused_ops_enabled():
+            from vllm_ascend.ascend_config import get_ascend_config
+
             # Group-level fused LIM / Copy-SFA state: the leader allocates, followers
             # share the leader's buffers (same ownership as the resolver workspace).
             ops.fused = create_fused_ops(runtime=runtime, leader_ops=leader_ops)
+            if leader_ops is None and get_ascend_config().validate_hisparse_lim:
+                page_stride = runtime.hot.attention_block_stride // runtime.hot.block_size
+                ops.fused.validation = LimValidation(
+                    runtime.device, runtime.max_num_reqs, runtime.max_swap_rows, page_stride
+                )
         return ops
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:

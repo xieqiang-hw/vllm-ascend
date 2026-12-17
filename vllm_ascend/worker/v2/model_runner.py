@@ -921,6 +921,22 @@ class NPUModelRunner(GPUModelRunner):
                 return super().capture_model()
             return super().capture_model(profile_only=profile_only)
 
+    def _prepare_lim_checks(self):
+        checks = {}
+        for name, layer in self.compilation_config.static_forward_context.items():
+            cache = getattr(layer, "hisparse_cache", None)
+            if cache is None:
+                cache = getattr(getattr(layer, "impl", None), "hisparse_cache", None)
+            if cache is None or not cache.runtime.is_group_leader or cache.draft_layer:
+                continue
+            fused = getattr(cache.runtime.cache_ops, "fused", None)
+            check = getattr(fused, "validation", None)
+            if check is not None:
+                # Clear stale capture, padding and skipped-layer data before replay.
+                check.data.zero_()
+                checks[name] = check
+        return checks
+
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
     @torch.inference_mode()
@@ -967,6 +983,9 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            checks = None
+            if not dummy_run and not is_profile and self.ascend_config.validate_hisparse_lim:
+                checks = self._prepare_lim_checks()
             try:
                 output = super().execute_model(
                     scheduler_output,
@@ -984,6 +1003,12 @@ class NPUModelRunner(GPUModelRunner):
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
+            if checks:
+                # Read all group summaries in one transfer outside graph capture.
+                summaries = torch.cat([check.data for check in checks.values()]).cpu()
+                sizes = [check.data.numel() for check in checks.values()]
+                for (name, check), data in zip(checks.items(), summaries.split(sizes), strict=True):
+                    check.report(name, data.tolist())
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
         if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:

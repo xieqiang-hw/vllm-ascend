@@ -107,6 +107,65 @@ class FusedPlan:
     hot_table: torch.Tensor
 
 
+class LimValidation:
+    """Keep LIM diagnostics at stable addresses for eager execution and graph replay."""
+
+    def __init__(self, device: torch.device, max_reqs: int, max_rows: int, page_stride: int):
+        self.max_reqs = max_reqs
+        self.page_stride = page_stride
+        self.data = torch.zeros(6 * max_reqs + max_rows, device=device, dtype=torch.int32)
+        self.reported: set[str] = set()
+
+    def record(self, plan: FusedPlan, topk: torch.Tensor, null_block: int) -> None:
+        # Capture before Copy-SFA and before followers reuse the shared tables.
+        block = plan.block_size
+        pages = torch.arange(plan.resident_table.shape[1], device=topk.device, dtype=torch.int32)
+        in_sequence = pages[None, :] * block < plan.seq_lens[:, None]
+        offload = ((plan.resident_table == null_block) & in_sequence).sum(1, dtype=torch.int32) * block
+        hot = (plan.hot_table != null_block).sum(1, dtype=torch.int32) * block
+        summary = torch.stack((plan.query_ends, plan.pool_entries, plan.seq_lens, offload, hot, plan.is_first_fill), 1)
+        self.data[: summary.numel()].copy_(summary.flatten())
+        counts = (topk >= 0).sum((1, 2), dtype=torch.int32)
+        self.data[6 * self.max_reqs : 6 * self.max_reqs + counts.numel()].copy_(counts)
+
+    def report(self, layer: str, data: list[int]) -> None:
+        counts = data[6 * self.max_reqs :]
+        start = 0
+        for request in range(self.max_reqs):
+            offset = 6 * request
+            end, state, seq, offload, hot, fill = data[offset : offset + 6]
+            if end <= start:
+                break  # Unwritten rows and graph padding.
+            if 0 <= state < self.max_reqs and seq > 0:
+                valid = counts[start:end]
+                minimum = min(valid)
+                max_topk = (end - start) * LIM_TOPK
+                bad_budget = offload > 0 and (
+                    offload < LIM_TOPK or hot > offload or hot < min(offload, max_topk)
+                )
+                reason = "invalid_budget" if bad_budget else "ok"
+                if minimum == 0:
+                    reason = "empty_topk" if not bad_budget else "empty_topk_invalid_budget"
+                if reason not in self.reported:
+                    self.reported.add(reason)
+                    log = logger.info if reason == "ok" else logger.warning
+                    log(
+                        "[hisparse] LIM check=%s layer=%s batch_row=%d state_row=%d seq_len=%d "
+                        "offload_tokens=%d hot_capacity=%d is_first_fill=%d valid_topk_count=%s page_stride=%d",
+                        reason,
+                        layer,
+                        request,
+                        state,
+                        seq,
+                        offload,
+                        hot,
+                        fill,
+                        valid,
+                        self.page_stride,
+                    )
+            start = end
+
+
 class AscendHiSparseFusedOps:
     """Owns every fused-operator buffer and call for one HiSparse index group."""
 
@@ -120,6 +179,7 @@ class AscendHiSparseFusedOps:
         self.device = device
         self.max_num_reqs = max_num_reqs
         self.max_rows = max_rows
+        self.validation: LimValidation | None = None
         # Core's residency uses the block pool's null block id (0 unless a backend
         # relocates it); both kernels receive the same value as their null marker
         # (resident_hot_block_null_value for LIM, resident_block_null_value for
@@ -564,6 +624,8 @@ class AscendHiSparseFusedOps:
             logger.debug("[hisparse] LIM first-call arg shapes %s", shapes)
             self._first_call_logged = True
         native.hisparse_fused_quant_lightning_indexer_manage(**lim_args)
+        if self.validation is not None:
+            self.validation.record(plan, self.topk_src[rows], self.resident_null_block)
         return self.topk_src[rows]
 
     # -------------------------------------------------------------- Copy-SFA

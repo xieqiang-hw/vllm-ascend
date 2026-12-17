@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.hisparse.fused_ops import LIM_UNION_ROWS, AscendHiSparseFusedOps
+from vllm_ascend.hisparse.fused_ops import LIM_UNION_ROWS, AscendHiSparseFusedOps, LimValidation
 
 BLOCK = 128
 RESIDENT_NULL_BLOCK = 0
@@ -110,6 +110,24 @@ def _make_metadata(query_lens, seq_lens, block_size=BLOCK, num_padded_tokens=0):
         uses_pcp_sharded_layout=False,
         pcp_has_global_prefill=False,
     )
+
+
+def test_lim_validation_distinguishes_partial_offload_from_padding_and_unbound_rows():
+    ops = _make_ops()
+    cache, leader = _make_handles(resident_pages=512, hot_width=80, page_stride=5)
+    cache.runtime.request_state_indices[:2] = torch.tensor([0, 1])
+    cache.block_table[1, :32] = 0
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([4, 4, 1, 0], [65536, 65536, 256, 0]))
+    check = LimValidation(ops.device, ops.max_num_reqs, ops.max_rows, 5)
+    topk = ops.topk_src[:9]
+    topk[:8].fill_(0)
+    topk[6].fill_(-1)
+    check.record(plan, topk, ops.resident_null_block)
+    data = check.data.tolist()
+    assert data[6:12] == [8, 1, 65536, 4096, 10240, 1]
+    assert data[6 * ops.max_num_reqs + 4 : 6 * ops.max_num_reqs + 8] == [2048, 2048, 0, 2048]
+    check.report("leader", data)
+    assert check.reported == {"ok", "empty_topk_invalid_budget"}
 
 
 def test_first_call_fills_from_scratch_and_masks_stale_hot_row():
