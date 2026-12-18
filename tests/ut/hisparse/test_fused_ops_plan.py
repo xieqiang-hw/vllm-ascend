@@ -128,6 +128,24 @@ def test_lim_validation_distinguishes_partial_offload_from_padding_and_unbound_r
     assert data[6 * ops.max_num_reqs + 4 : 6 * ops.max_num_reqs + 8] == [2048, 2048, 0, 2048]
     check.report("leader", data)
     assert check.reported == {"ok", "empty_topk_invalid_budget"}
+    check._sequential_fill = True
+    check.reported.clear()
+    check.report("leader", data)
+    assert check.reported == {"ok", "empty_topk"}
+
+
+@pytest.mark.parametrize("crossing", [80, 81])
+def test_a5_sequential_fill_repeats_and_resets_at_capacity(crossing):
+    ops = _make_ops()
+    ops._sequential_fill = True
+    cache, leader = _make_handles(resident_pages=512, hot_width=80, page_stride=5)
+    cache.runtime.request_state_indices[:2] = torch.tensor([1, 0])
+    for step, pages in enumerate([0, 4, 4, 32, 79, crossing, 87]):
+        cache.block_table[1, : 2 * pages : 2] = 0
+        plan = ops.plan_for_batch(cache, leader, _make_metadata([4, 4], [65536, 65536]))
+        assert plan.is_first_fill.tolist() == [int(step < 6), int(step == 0)]
+        if pages:
+            assert (plan.hot_table[0] != 0).sum() == 80
 
 
 def test_first_call_fills_from_scratch_and_masks_stale_hot_row():

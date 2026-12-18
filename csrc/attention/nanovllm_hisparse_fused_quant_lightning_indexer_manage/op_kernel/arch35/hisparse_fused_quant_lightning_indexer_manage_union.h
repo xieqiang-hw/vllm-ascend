@@ -1847,13 +1847,50 @@ private:
         }
     }
 
+    // Enumerate pages in logical order. Vectorize the token IDs within each
+    // page and retain the sorted list in UB for the existing SIMT slot repair.
+    __aicore__ inline bool SequentialFill(const MixedRequest &req)
+    {
+        auto sources = sourceBuf_.Get<int32_t>();
+        const uint32_t blocks = req.offloadEnd >> kvBlockShift_;
+        const uint32_t page = 1U << kvBlockShift_;
+        uint32_t written = 0U;
+        for (uint32_t word = 0U; word * 32U < blocks && written < req.budget; ++word) {
+            const uint32_t bits = req.bitmap.GetValue(word);
+            if (bits == 0U) continue;
+            for (uint32_t bit = 0U; bit < 32U && written < req.budget; ++bit) {
+                const uint32_t block = word * 32U + bit;
+                if (block >= blocks || ((bits >> bit) & 1U) == 0U) continue;
+                const uint32_t offset = written % UNION_CAPACITY;
+                const uint32_t begin = block << kvBlockShift_;
+                if (page >= 8U) {
+                    auto ids = sources[offset];
+                    Arange<int32_t>(ids, static_cast<int32_t>(begin), 1, static_cast<int32_t>(page));
+                } else {
+                    // Sub-32-byte pages need unaligned scalar stores.
+                    for (uint32_t i = 0U; i < page; ++i)
+                        sources.SetValue(offset + i, static_cast<int32_t>(begin + i));
+                }
+                written += page;
+                if (offset + page == UNION_CAPACITY || written == req.budget) {
+                    UnionSync<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                    StoreMixedSources(req.missBase + written - offset - page, sources, offset + page);
+                    UnionSync<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+                }
+            }
+        }
+        return written == req.budget;
+    }
+
     __aicore__ inline bool ProcessBitmapRequest(
         uint32_t batch, uint32_t queryStart, uint32_t routes, bool firstFill, bool continuousFirstFill)
     {
         const uint32_t finalLen = static_cast<uint32_t>(finalSeqLengthsKvGm_.GetValue(batch));
         const uint32_t length = static_cast<uint32_t>(offloadedLensGm_.GetValue(batch));
         const uint32_t poolRow = static_cast<uint32_t>(reqPoolEntriesGm_.GetValue(batch));
-        const uint32_t budget = ReadBudget(batch, poolRow);
+        const uint32_t capacity = ReadBudget(batch, poolRow);
+        const bool sequential = firstFill && length < capacity;
+        const uint32_t budget = sequential ? length : capacity;
         if (!lim_cache_budget::Valid(budget, length, routes) || length > finalLen ||
             budget > outputCapacity_)
             return false;
@@ -1881,6 +1918,13 @@ private:
             total += length;
         }
         UnionSync<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+        if (sequential) {
+            if (!SequentialFill(req)) return false;
+            CommitMixedFirstFill(req, budget, budget <= UNION_CAPACITY, false);
+            RepairMissRows(queryStart, routes, lengths, req.missBase, budget, req.cacheBase);
+            PublishWideCounts(batch, queryStart, routes, lengths, budget);
+            return true;
+        }
         if (total == 0U && !firstFill) {
             PublishWideCounts(batch, queryStart, routes, lengths, 0U);
             return true;
