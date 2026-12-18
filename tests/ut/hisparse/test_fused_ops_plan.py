@@ -7,8 +7,8 @@ The v2 fused LIM takes ``is_first_fill`` instead of the old ``request_state``:
 no "no bookkeeping" state (-3) at all. A request shows its state through its
 block tables: an offloaded page is a null ``resident_block_table`` entry and
 means the request holds a hot region, whose pages give the hot budget. These
-tests pin the content-based readiness checks (first use, hot region
-fingerprint, sequence monotonicity), the table alignment (stale hot rows, HMA
+tests pin the content-based readiness checks (first use, ordered hot
+pages, sequence monotonicity), the table alignment (stale hot rows, HMA
 page stride, unbound and padded rows, one width for the three tables), the
 pool rows and the valid-row count, on CPU, without the fused kernels.
 
@@ -128,23 +128,53 @@ def test_lim_validation_distinguishes_partial_offload_from_padding_and_unbound_r
     assert data[6 * ops.max_num_reqs + 4 : 6 * ops.max_num_reqs + 8] == [2048, 2048, 0, 2048]
     check.report("leader", data)
     assert check.reported == {"ok", "empty_topk"}
-    data[11] = 0  # A partial region cannot be used in steady state.
+    data[11] = 0  # An incremental fill also permits a partial region.
+    check.reported.clear()
+    check.report("leader", data)
+    assert check.reported == {"ok", "empty_topk"}
+    data[10] = 128  # Insufficient capacity in the normal TopK path.
     check.reported.clear()
     check.report("leader", data)
     assert check.reported == {"ok", "empty_topk_invalid_budget"}
 
 
 @pytest.mark.parametrize("crossing", [80, 81])
-def test_sequential_fill_repeats_and_resets_at_capacity(crossing):
+def test_incremental_fill_and_reset_at_capacity(crossing):
     ops = _make_ops()
     cache, leader = _make_handles(resident_pages=512, hot_width=80, page_stride=5)
     cache.runtime.request_state_indices[:2] = torch.tensor([1, 0])
     for step, pages in enumerate([0, 4, 4, 32, 79, crossing, 87]):
         cache.block_table[1, : 2 * pages : 2] = 0
         plan = ops.plan_for_batch(cache, leader, _make_metadata([4, 4], [65536, 65536]))
-        assert plan.is_first_fill.tolist() == [int(step < 6), int(step == 0)]
+        assert plan.is_first_fill.tolist() == [int(step in (0, 1, 5)), int(step == 0)]
+        assert plan.copy_is_first_fill.tolist() == [int(step < 6), int(step == 0)]
         if pages:
             assert (plan.hot_table[0] != 0).sum() == 80
+
+
+def test_incremental_fill_resets_on_hot_reorder_or_offload_replacement():
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[0] = 0
+    _offload_page(cache, 0, 1)
+    metadata = _make_metadata([1], [512])
+
+    def flags():
+        plan = ops.plan_for_batch(cache, leader, metadata)
+        return plan.is_first_fill.item(), plan.copy_is_first_fill.item()
+
+    assert flags() == (1, 1)
+    assert flags() == (0, 1)
+    hot = cache.runtime.hot_block_table
+    hot[0, :2] = hot[0, :2].flip(0)
+    assert flags() == (1, 1)
+    cache.source_block_table[0, 1] += 1
+    assert flags() == (1, 1)
+    _offload_page(cache, 0, 0)  # Earlier logical page, appended to existing slots.
+    assert flags() == (0, 1)
+    cache.block_table[0, 1] = 2
+    _offload_page(cache, 0, 2)
+    assert flags() == (1, 1)
 
 
 def test_first_call_fills_from_scratch_and_masks_stale_hot_row():
@@ -181,11 +211,12 @@ def test_follower_reuses_leader_fill_flag():
     follower = copy(leader)
     follower.runtime = copy(leader.runtime)
     follower.runtime.is_group_leader = False
-    for length, fill in [(256, 1), (260, 1)]:
+    for length, fill in [(256, 1), (260, 0)]:
         metadata = _make_metadata([4], [length])
         ops.plan_for_batch(leader, leader, metadata)
         plan = ops.plan_for_batch(follower, leader, metadata)
         assert plan.is_first_fill.tolist() == [fill]
+        assert plan.copy_is_first_fill.tolist() == [1]
 
 
 def test_sequence_rewind_fills_from_scratch():
@@ -373,6 +404,7 @@ def test_lim_call_passes_the_kernel_contract(dtype, scale_dtype):
     stub = ops._native = _KernelStub()
     _call_lim(ops, cache, leader, scale_dtype, dtype)
     call = stub.lim
+    assert call["is_first_fill"].data_ptr() == ops.is_first_fill.data_ptr()
     assert call["resident_hot_block_null_value"] == RESIDENT_NULL_BLOCK
     assert call["kv_block_size"] == BLOCK
     assert call["query_dequant_scale"].dtype == scale_dtype
@@ -422,6 +454,7 @@ def test_copy_sfa_call_passes_the_kernel_contract():
     assert address == cache.runtime.host_cache.data_ptr()
     assert device == out.device
     call = stub.copy_sfa
+    assert call["is_first_fill"].data_ptr() == ops.copy_is_first_fill.data_ptr()
     # Packed 656-byte C8 rows on both tiers; the host tier through its mapping.
     assert call["hbm_kv_bytes"].shape == (4, BLOCK, 1, 656)
     assert call["dram_kv_bytes"] is stub.host_tensor

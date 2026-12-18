@@ -30,7 +30,9 @@ to turn those ids into host addresses. The kernels own the hot bookkeeping:
 resident) is this module's buffer, written by LIM, not Core's resolver state.
 ``request_state`` is replaced by ``is_first_fill``: 1 when the kernel's
 per-request history cannot be extended (first LIM call, hot region allocated or
-freed, rewound sequence), 0 when it can. ``num_valid_rows`` bounds the real
+freed, rewound sequence), 0 when it can. Copy-SFA also uses the bulk copy
+list for incremental fills below capacity, even when the list is empty.
+``num_valid_rows`` bounds the real
 requests; graph padding appends the rest. ``dst_slot = -1`` means "no hot slot"
 (null).
 """
@@ -99,7 +101,8 @@ class FusedPlan:
     # The cache_slots_pool row of every request (the scratch row for the ones
     # without residency).
     pool_entries: torch.Tensor
-    is_first_fill: torch.Tensor
+    is_first_fill: torch.Tensor  # LIM history reset
+    copy_is_first_fill: torch.Tensor  # Copy-SFA bulk copy list
     query_ends: torch.Tensor
     seq_lens: torch.Tensor
     source_table: torch.Tensor
@@ -143,7 +146,7 @@ class LimValidation:
                 bad_budget = offload > 0 and (
                     offload < LIM_TOPK or hot > offload or hot < min(offload, max_topk)
                 )
-                if 0 < offload < hot and fill == 1:
+                if 0 < offload < hot and fill in (0, 1):
                     bad_budget = False
                 reason = "invalid_budget" if bad_budget else "ok"
                 if minimum == 0:
@@ -217,19 +220,14 @@ class AscendHiSparseFusedOps:
         # Aligned per-request metadata.
         self.pool_entries = torch.zeros(reqs, dtype=torch.int32, device=device)
         self.is_first_fill = torch.zeros(reqs, dtype=torch.int32, device=device)
+        self.copy_is_first_fill = torch.zeros_like(self.is_first_fill)
         self.num_valid_rows = torch.zeros(1, dtype=torch.int32, device=device)
         # State rows whose request already ran a LIM call that advanced the
         # kernel's history. -1 means "never seen", i.e. the row's first LIM call
         # fills from scratch. The extra scratch slot absorbs the rows that do not
         # publish (padding, unbound) so the scatter stays unique.
         self._seen_state = torch.full((reqs + 1,), -1, dtype=torch.int32, device=device)
-        # The hot region fingerprint of the last LIM call per state row: the
-        # sum of the request's hot page ids. Core changes those ids only when it
-        # allocates or frees the region, so the kernel's own bookkeeping (pool
-        # writes, misses, evictions) never trips it. A row is incremental
-        # (is_first_fill=0) only if its region is unchanged and its sequence did
-        # not rewind. All three carry the same extra scratch slot as _seen_state.
-        self._last_hot_fp = torch.zeros(reqs + 1, dtype=torch.int64, device=device)
+        self._last_partial = torch.zeros(reqs + 1, dtype=torch.int32, device=device)
         self._last_seq = torch.zeros(reqs + 1, dtype=torch.int32, device=device)
         self.query_ends = torch.ones(reqs, dtype=torch.int32, device=device)
         self.seq_lens = torch.ones(reqs, dtype=torch.int32, device=device)
@@ -292,7 +290,10 @@ class AscendHiSparseFusedOps:
         """
         width = max(pages, source_pages, hot_pages)
         if self._block_tables is None:
-            # First (warm-up) forward: fixed geometry from then on.
+            # Store ordered hot pages and the offloaded set by pool row, not batch position.
+            rows = self.max_num_reqs + 1
+            self._last_hot = torch.zeros((rows, hot_pages), dtype=torch.int32, device=self.device)
+            self._last_sources = torch.zeros((rows, pages), dtype=torch.int32, device=self.device)
             self._block_tables = torch.zeros((3, self.max_num_reqs, width), dtype=torch.int32, device=self.device)
             if self._page_ids is None:
                 self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
@@ -330,6 +331,9 @@ class AscendHiSparseFusedOps:
         num_reqs = attn_metadata.num_reqs
         num_decodes = attn_metadata.num_decodes
         num_prefills = attn_metadata.num_prefills
+        if num_decode == 0 and cache.runtime.is_group_leader:
+            # A prefill-only step can recycle a row without a decode plan.
+            self._seen_state.fill_(-1)
         if (
             num_decode <= 0
             or num_prefill < 0
@@ -439,33 +443,37 @@ class AscendHiSparseFusedOps:
         self.num_valid_rows.copy_(active_req.sum(dim=0, dtype=torch.int32).reshape(1))
         self.seq_lens[:num_decodes].copy_(seq_lens)
         self.query_ends[:num_decodes].copy_(attn_metadata.query_start_loc[1 : num_decodes + 1].to(torch.int32))
-        # is_first_fill: the readiness protocol over the hot region's page set
-        # (see _last_hot_fp). Content checks make recycled state rows, a region
-        # allocated or freed and preempted requests fill from scratch (1)
-        # without any extra hooks. The fingerprint is the sum of the hot page
-        # ids, so a region freed and immediately re-allocated the *same* page set
-        # would not trip it; Core never hands back a page it just freed within a
-        # step, so this holds today. A Core hot-region generation counter would
-        # make it airtight if that ever changes.
-        # LIM runs once per group. Followers must see the leader's fill flag
-        # even though its history already reflects this step.
+        # Only the leader advances history. Followers reuse both flags for this step.
         if cache.runtime.is_group_leader:
-            hot_fp = (hot[:, :hot_pages].sum(dim=1, dtype=torch.int64) + 1) * has_hot
-            seen = self._seen_state.index_select(0, state_rows_i64)
-            last_hot_fp = self._last_hot_fp.index_select(0, state_rows_i64)
-            last_seq = self._last_seq.index_select(0, state_rows_i64)
-            ready = active_valid & (seen >= 0) & (last_hot_fp == hot_fp) & (last_seq <= seq_lens)
-            # A partial fill must never authorize steady state, even when
-            # the next step jumps straight past the hot region width.
             partial = has_hot & (offload_pages < hot_pages)
-            ready = ready & ~partial
-            hot_fp = hot_fp.masked_fill(partial, -1)
-            self.is_first_fill[:num_decodes].copy_((active_valid & ~ready).to(torch.int32))
-            scratch = torch.full_like(state_rows_i64, self.max_num_reqs)
-            index = torch.where(active_valid, state_rows_i64, scratch)
-            self._seen_state.scatter_(0, index, torch.where(active_valid, state_rows.to(torch.int32), seen))
-            self._last_hot_fp.scatter_(0, index, torch.where(active_valid, hot_fp, last_hot_fp))
-            self._last_seq.scatter_(0, index, torch.where(active_valid, seq_lens, last_seq))
+            current_hot = hot[:, :hot_pages]
+            seen = self._seen_state.index_select(0, state_rows_i64)
+            last_seq = self._last_seq.index_select(0, state_rows_i64)
+            last_partial = self._last_partial.index_select(0, state_rows_i64)
+            last_hot = self._last_hot.index_select(0, state_rows_i64)
+            # Source block IDs are non-negative. An absent page cannot match an old source.
+            sources = source[:, :resident_pages].masked_fill(~offloaded, -1)
+            last_sources = self._last_sources.index_select(0, state_rows_i64)
+            # Dense slots can only be extended if every old page is still offloaded
+            # and its physical destination is unchanged. Reset on either threshold crossing.
+            ready = (
+                (seen >= 0)
+                & (last_seq <= seq_lens)
+                & (last_partial == partial)
+                & (last_hot == current_hot).all(dim=1)
+                & ~((last_sources >= 0) & (last_sources != sources)).any(dim=1)
+            )
+            reset = active_valid & ~ready
+            self.is_first_fill[:num_decodes].copy_(reset)
+            self.copy_is_first_fill[:num_decodes].copy_(reset | partial)
+            index = self.pool_entries[:num_decodes].long()
+            # A row absent from this decode may be recycled before the next one.
+            self._seen_state.fill_(-1)
+            self._seen_state.scatter_(0, index, self.pool_entries[:num_decodes])
+            self._last_seq.scatter_(0, index, seq_lens)
+            self._last_partial.scatter_(0, index, partial.int())
+            self._last_hot.index_copy_(0, index, current_hot)
+            self._last_sources.index_copy_(0, index, sources)
         return FusedPlan(
             num_decode_tokens=num_decode,
             num_prefill_tokens=num_prefill,
@@ -475,6 +483,7 @@ class AscendHiSparseFusedOps:
             num_valid_rows=self.num_valid_rows,
             pool_entries=self.pool_entries[:num_decodes],
             is_first_fill=self.is_first_fill[:num_decodes],
+            copy_is_first_fill=self.copy_is_first_fill[:num_decodes],
             query_ends=self.query_ends[:num_decodes],
             seq_lens=self.seq_lens[:num_decodes],
             source_table=source,
@@ -679,7 +688,7 @@ class AscendHiSparseFusedOps:
             hot_block_table=plan.hot_table,
             actual_seq_lengths_query=plan.query_ends,
             actual_seq_lengths_key=plan.seq_lens,
-            is_first_fill=plan.is_first_fill,
+            is_first_fill=plan.copy_is_first_fill,
             topk_src_ids=self.topk_src[rows],
             topk_dst_slots=self.topk_dst[rows],
             topk_miss_counts=self.topk_miss_counts[rows],

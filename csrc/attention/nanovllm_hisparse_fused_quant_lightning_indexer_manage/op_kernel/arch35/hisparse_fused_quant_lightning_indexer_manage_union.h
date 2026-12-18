@@ -8,6 +8,7 @@
 #ifndef HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_UNION_H
 #define HISPARSE_FUSED_QUANT_LIGHTNING_INDEXER_MANAGE_UNION_H
 
+#include "../lim_incremental.h"
 #include "kernel_operator.h"
 #include "hisparse_fused_quant_lightning_indexer_manage_union_vf.h"
 #include "hisparse_fused_quant_lightning_indexer_manage_sort.h"
@@ -2146,14 +2147,15 @@ private:
     }
 
     __aicore__ inline void CommitMixedFirstFill(
-        const MixedRequest &req, uint32_t selected, bool keepLocal, bool continuousFirstFill)
+        const MixedRequest &req, uint32_t selected, bool keepLocal, bool continuousFirstFill,
+        uint32_t slotBase = 0U)
     {
         auto scratch = pairInputBuf_.Get<int32_t>();
         auto pool = cacheSlotsGm_[req.cacheBase];
         DataCacheCleanAndInvalid<int32_t, CacheLine::ENTIRE_DATA_CACHE,
             DcciDst::CACHELINE_OUT>(pool);
         UnionSync<HardEvent::S_V>(HardEvent::S_V);
-        lim_first_fill::ClearPool(pool, scratch, sourceCapacity_, UNION_TOPK);
+        if (req.firstFill) lim_first_fill::ClearPool(pool, scratch, sourceCapacity_, UNION_TOPK);
         UnionSync<HardEvent::MTE3_V>(HardEvent::MTE3_V);
         for (uint32_t offset = 0U; offset < req.budget; offset += UNION_TOPK) {
             const uint32_t count = req.budget - offset < UNION_TOPK ? req.budget - offset : UNION_TOPK;
@@ -2164,7 +2166,7 @@ private:
                 UnionSync<HardEvent::MTE2_V>(HardEvent::MTE2_V);
                 asc_vf_call<lim_simt::InstallFirstFillChunk>(
                     dim3(LIM_SIMT_THREADS), (__gm__ int32_t *)pool.GetPhyAddr(),
-                    (__ubuf__ int32_t *)scratch.GetPhyAddr(), offset, count);
+                    (__ubuf__ int32_t *)scratch.GetPhyAddr(), slotBase + offset, count);
                 UnionSync<HardEvent::V_MTE2>(HardEvent::V_MTE2);
                 continue;
             }
@@ -2172,18 +2174,18 @@ private:
             (void)continuousFirstFill;
 #endif
             for (uint32_t i = 0; i < count; ++i)
-                pool.SetValue(static_cast<uint32_t>(scratch.GetValue(i)), static_cast<int32_t>(offset + i));
+                pool.SetValue(static_cast<uint32_t>(scratch.GetValue(i)), static_cast<int32_t>(slotBase + offset + i));
         }
         PipeBarrier<PIPE_ALL>();
         DataCacheCleanAndInvalid<int32_t, CacheLine::ENTIRE_DATA_CACHE,
             DcciDst::CACHELINE_OUT>(pool);
         lim_first_fill::PublishDestinations(
-            unionDestinationsGm_[req.missBase], scratch, req.budget, UNION_TOPK);
+            unionDestinationsGm_[req.missBase], scratch, req.budget, UNION_TOPK, slotBase);
         if (keepLocal && selected != 0U) {
             // Repair only the selected union. The later filler IDs are not
             // part of its ordered lookup.
             auto destinations = pairOutputBuf_.Get<int32_t>();
-            Arange<int32_t>(destinations, 0, 1, static_cast<int32_t>(UNION_CAPACITY));
+            Arange<int32_t>(destinations, static_cast<int32_t>(slotBase), 1, static_cast<int32_t>(UNION_CAPACITY));
             UnionSync<HardEvent::V_MTE2>(HardEvent::V_MTE2);
         }
         UnionSync<HardEvent::MTE3_S>(HardEvent::MTE3_S);
@@ -2229,6 +2231,7 @@ private:
                 if (block >= blocks || ((bits >> bit) & 1U) == 0U) continue;
                 const uint32_t offset = written % UNION_CAPACITY;
                 const uint32_t begin = block << kvBlockShift_;
+                if (!req.firstFill && cacheSlotsGm_.GetValue(req.cacheBase + begin) >= 0) continue;
                 if (page >= 8U) {
                     auto ids = sources[offset];
                     Arange<int32_t>(ids, static_cast<int32_t>(begin), 1, static_cast<int32_t>(page));
@@ -2255,7 +2258,7 @@ private:
         const uint32_t length = static_cast<uint32_t>(offloadedLensGm_.GetValue(batch));
         const uint32_t poolRow = static_cast<uint32_t>(reqPoolEntriesGm_.GetValue(batch));
         const uint32_t capacity = ReadBudget(batch, poolRow);
-        const bool sequential = firstFill && length < capacity;
+        const bool sequential = length < capacity;
         const uint32_t budget = sequential ? length : capacity;
         if (!lim_cache_budget::Valid(budget, length, routes) || length > finalLen ||
             budget > outputCapacity_)
@@ -2285,10 +2288,20 @@ private:
         }
         UnionSync<HardEvent::S_MTE2>(HardEvent::S_MTE2);
         if (sequential) {
-            if (!SequentialFill(req)) return false;
-            CommitMixedFirstFill(req, budget, budget <= UNION_CAPACITY, false);
-            RepairMissRows(queryStart, routes, lengths, req.missBase, budget, req.cacheBase);
-            PublishWideCounts(batch, queryStart, routes, lengths, budget);
+            uint32_t cached = 0U;
+            if (!firstFill && !lim_incremental::CountCached(req.bitmap, cacheSlotsGm_[req.cacheBase],
+                                                          kvBlockShift_, length, finalLen, cached)) return false;
+            const uint32_t copies = length - cached;
+            if (copies != 0U) {
+                auto append = req;
+                append.budget = copies;
+                if (!SequentialFill(append)) return false;
+                CommitMixedFirstFill(append, copies, copies <= UNION_CAPACITY, false, cached);
+                RepairMissRows(queryStart, routes, lengths, req.missBase, copies, req.cacheBase);
+            } else if (total != 0U) {
+                return false;
+            }
+            PublishWideCounts(batch, queryStart, routes, lengths, copies);
             return true;
         }
         if (total == 0U && !firstFill) {
