@@ -3216,6 +3216,37 @@ private:
             lengths[route - queryStart] = count;
             occurrences += count;
         }
+        if (firstFill && static_cast<uint32_t>(candidateLengthsGm.GetValue(batch)) < cacheCount) {
+            // Every offloaded token fits. Skip the query union and publish bitmap runs in order.
+            const uint32_t length = static_cast<uint32_t>(candidateLengthsGm.GetValue(batch));
+            ClearFirstDecodePool(row);
+            // Keep Arange's seed separate from the slice being read by MTE3.
+            auto identity = pairInBuf.Get<int32_t>();
+            auto ids = identity[FIRST_DECODE_LIST_CHUNK];
+            Arange<int32_t>(identity, 0, 1, static_cast<int32_t>(FIRST_DECODE_LIST_CHUNK));
+            PipeBarrier<PIPE_V>();
+            for (uint32_t end = 0U, written = 0U; written < length;) {
+                const uint32_t begin = NextOffloadedRun(bitmapBase, actual, end);
+                if (begin >= end || end - begin > length - written) return false;
+                for (uint32_t start = begin; start < end; start += FIRST_DECODE_LIST_CHUNK) {
+                    const uint32_t count = LIMtpC8Common::Min(end - start, FIRST_DECODE_LIST_CHUNK);
+                    Adds(ids, identity, static_cast<int32_t>(start), count);
+                    PipeBarrier<PIPE_V>();
+                    Sync<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                    DataCopyPad(missSourcesGm[missBase + written], ids,
+                                {1, static_cast<uint16_t>(count * sizeof(int32_t)), 0, 0});
+                    for (uint32_t i = 0U; i < count; ++i) {
+                        cacheSlotsGm.SetValue(cacheBase + start + i, static_cast<int32_t>(written + i));
+                    }
+                    Sync<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+                    written += count;
+                }
+            }
+            PublishFirstDecodeLists(batch, length, ids, true);
+            ResolveFirstDecodeTopk(queryStart, queryEnd, 0U, ids, row, true);
+            PublishCounts(batch, queryStart, queryEnd, length, ROUTE_COUNTS_FROM_WORKSPACE);
+            return true;
+        }
         if (occurrences == 0U && !firstFill) {
             PublishCounts(batch, queryStart, queryEnd, 0, 0);
             return true;

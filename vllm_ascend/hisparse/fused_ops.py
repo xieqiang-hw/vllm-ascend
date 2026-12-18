@@ -47,7 +47,6 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
-from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
@@ -114,7 +113,6 @@ class LimValidation:
     def __init__(self, device: torch.device, max_reqs: int, max_rows: int, page_stride: int):
         self.max_reqs = max_reqs
         self.page_stride = page_stride
-        self._sequential_fill = device.type == "npu" and is_950()
         self.data = torch.zeros(6 * max_reqs + max_rows, device=device, dtype=torch.int32)
         self.reported: set[str] = set()
 
@@ -145,7 +143,7 @@ class LimValidation:
                 bad_budget = offload > 0 and (
                     offload < LIM_TOPK or hot > offload or hot < min(offload, max_topk)
                 )
-                if 0 < offload < hot and fill == 1 and self._sequential_fill:
+                if 0 < offload < hot and fill == 1:
                     bad_budget = False
                 reason = "invalid_budget" if bad_budget else "ok"
                 if minimum == 0:
@@ -183,7 +181,6 @@ class AscendHiSparseFusedOps:
         self.device = device
         self.max_num_reqs = max_num_reqs
         self.max_rows = max_rows
-        self._sequential_fill = device.type == "npu" and is_950()
         self.validation: LimValidation | None = None
         # Core's residency uses the block pool's null block id (0 unless a backend
         # relocates it); both kernels receive the same value as their null marker
@@ -429,7 +426,7 @@ class AscendHiSparseFusedOps:
         pages = (seq_lens + block - 1) // block
         valid_page = self._page_ids[None, :resident_pages] < pages[:, None]
         offloaded = (resident[:, :resident_pages] == self.resident_null_block) & valid_page
-        if self._sequential_fill and cache.runtime.is_group_leader:
+        if cache.runtime.is_group_leader:
             offload_pages = offloaded.sum(dim=1, dtype=torch.int32)
             has_hot = active_valid & (offload_pages > 0)
         else:
@@ -458,12 +455,11 @@ class AscendHiSparseFusedOps:
             last_hot_fp = self._last_hot_fp.index_select(0, state_rows_i64)
             last_seq = self._last_seq.index_select(0, state_rows_i64)
             ready = active_valid & (seen >= 0) & (last_hot_fp == hot_fp) & (last_seq <= seq_lens)
-            if self._sequential_fill:
-                # A partial fill must never authorize steady state, even when
-                # the next step jumps straight past the hot region width.
-                partial = has_hot & (offload_pages < hot_pages)
-                ready = ready & ~partial
-                hot_fp = hot_fp.masked_fill(partial, -1)
+            # A partial fill must never authorize steady state, even when
+            # the next step jumps straight past the hot region width.
+            partial = has_hot & (offload_pages < hot_pages)
+            ready = ready & ~partial
+            hot_fp = hot_fp.masked_fill(partial, -1)
             self.is_first_fill[:num_decodes].copy_((active_valid & ~ready).to(torch.int32))
             scratch = torch.full_like(state_rows_i64, self.max_num_reqs)
             index = torch.where(active_valid, state_rows_i64, scratch)

@@ -127,17 +127,16 @@ def test_lim_validation_distinguishes_partial_offload_from_padding_and_unbound_r
     assert data[6:12] == [8, 1, 65536, 4096, 10240, 1]
     assert data[6 * ops.max_num_reqs + 4 : 6 * ops.max_num_reqs + 8] == [2048, 2048, 0, 2048]
     check.report("leader", data)
-    assert check.reported == {"ok", "empty_topk_invalid_budget"}
-    check._sequential_fill = True
+    assert check.reported == {"ok", "empty_topk"}
+    data[11] = 0  # A partial region cannot be used in steady state.
     check.reported.clear()
     check.report("leader", data)
-    assert check.reported == {"ok", "empty_topk"}
+    assert check.reported == {"ok", "empty_topk_invalid_budget"}
 
 
 @pytest.mark.parametrize("crossing", [80, 81])
-def test_a5_sequential_fill_repeats_and_resets_at_capacity(crossing):
+def test_sequential_fill_repeats_and_resets_at_capacity(crossing):
     ops = _make_ops()
-    ops._sequential_fill = True
     cache, leader = _make_handles(resident_pages=512, hot_width=80, page_stride=5)
     cache.runtime.request_state_indices[:2] = torch.tensor([1, 0])
     for step, pages in enumerate([0, 4, 4, 32, 79, crossing, 87]):
@@ -182,7 +181,7 @@ def test_follower_reuses_leader_fill_flag():
     follower = copy(leader)
     follower.runtime = copy(leader.runtime)
     follower.runtime.is_group_leader = False
-    for length, fill in [(256, 1), (260, 0)]:
+    for length, fill in [(256, 1), (260, 1)]:
         metadata = _make_metadata([4], [length])
         ops.plan_for_batch(leader, leader, metadata)
         plan = ops.plan_for_batch(follower, leader, metadata)
@@ -202,13 +201,13 @@ def test_sequence_rewind_fills_from_scratch():
 
 def test_first_offload_exposes_hot_region_then_settles():
     ops = _make_ops()
-    cache, leader = _make_handles()
+    cache, leader = _make_handles(resident_pages=32, hot_width=16)
     cache.runtime.request_state_indices[0] = 0
-    ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
-    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [257])).is_first_fill[0] == 0
-    # Core unpins page 0: the request now holds a hot region, gathered whole.
-    _offload_page(cache, 0, 0)
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [258]))
+    ops.plan_for_batch(cache, leader, _make_metadata([1], [2304]))
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [2305])).is_first_fill[0] == 0
+    # Core releases 16 pages: the request now holds a hot region, gathered whole.
+    cache.block_table[0, :16] = RESIDENT_NULL_BLOCK
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [2306]))
     assert plan.is_first_fill[0] == 1
     hot_width = cache.runtime.hot_block_table.shape[1]
     assert torch.equal(plan.hot_table[0, :hot_width], cache.runtime.hot_block_table[0])
@@ -216,20 +215,20 @@ def test_first_offload_exposes_hot_region_then_settles():
     assert torch.all(plan.hot_table[0, hot_width:] == RESIDENT_NULL_BLOCK)
     assert plan.resident_table[0, 0] == RESIDENT_NULL_BLOCK
     # The next steps see the same region: incremental again.
-    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [259])).is_first_fill[0] == 0
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [2307])).is_first_fill[0] == 0
 
 
 def test_hot_region_reallocation_fills_again():
     ops = _make_ops()
-    cache, leader = _make_handles()
+    cache, leader = _make_handles(resident_pages=32, hot_width=16)
     cache.runtime.request_state_indices[0] = 0
-    _offload_page(cache, 0, 0)
-    ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
-    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [257])).is_first_fill[0] == 0
+    cache.block_table[0, :16] = RESIDENT_NULL_BLOCK
+    ops.plan_for_batch(cache, leader, _make_metadata([1], [2304]))
+    assert ops.plan_for_batch(cache, leader, _make_metadata([1], [2305])).is_first_fill[0] == 0
     # Core hands the request a different hot region (or frees and re-admits
     # it): the kernel's page set is stale.
     cache.runtime.hot_block_table[0, 0] += 50
-    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [258]))
+    plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [2306]))
     assert plan.is_first_fill[0] == 1
     assert int(plan.hot_table[0, 0]) == 150
 
