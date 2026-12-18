@@ -367,6 +367,30 @@ def grouped_copy_runner():
     return runner
 
 
+def test_lim_recycled_and_resumed_rows_reset_before_forward(grouped_copy_runner, monkeypatch):
+    from vllm_ascend.worker.v2 import model_runner
+
+    runner = grouped_copy_runner
+    runner._lim_enabled = True
+    runner.device = torch.device("cpu")
+    runner.req_states = SimpleNamespace(req_id_to_index={"new": 2, "resumed": 0, "live": 1})
+    fused = MagicMock()
+    runner._lim_leaders = lambda: iter([("leader", fused)])
+    monkeypatch.setattr(model_runner, "async_copy_to_gpu", torch.as_tensor)
+    monkeypatch.setattr(upstream.GPUModelRunner, "update_requests", lambda self, output: None)
+    output = SimpleNamespace(
+        kv_cache_block_copies=None,
+        scheduled_new_reqs=[SimpleNamespace(req_id="new")],
+        scheduled_cached_reqs=SimpleNamespace(resumed_req_ids={"resumed"}),
+    )
+    runner.update_requests(output)
+    assert sorted(fused.invalidate_request_rows.call_args.args[0].tolist()) == [0, 2]
+    output.scheduled_new_reqs = []
+    output.scheduled_cached_reqs.resumed_req_ids.clear()
+    runner.update_requests(output)
+    fused.invalidate_request_rows.assert_called_once()
+
+
 def _make_grouped_copy_output(copies, new_tables=(), cached_tables=()):
     return SimpleNamespace(
         kv_cache_block_copies=copies,

@@ -737,6 +737,9 @@ class NPUModelRunner(GPUModelRunner):
 
         self._fill_c8_mxfp_v_scale_caches()
         if self.vllm_config.attention_config.hisparse_config is not None:
+            from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
+
+            self._lim_enabled = fused_ops_enabled()
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
 
@@ -921,8 +924,7 @@ class NPUModelRunner(GPUModelRunner):
                 return super().capture_model()
             return super().capture_model(profile_only=profile_only)
 
-    def _prepare_lim_checks(self):
-        checks = {}
+    def _lim_leaders(self):
         for name, layer in self.compilation_config.static_forward_context.items():
             cache = getattr(layer, "hisparse_cache", None)
             if cache is None:
@@ -930,6 +932,12 @@ class NPUModelRunner(GPUModelRunner):
             if cache is None or not cache.runtime.is_group_leader or cache.draft_layer:
                 continue
             fused = getattr(cache.runtime.cache_ops, "fused", None)
+            if fused is not None:
+                yield name, fused
+
+    def _prepare_lim_checks(self):
+        checks = {}
+        for name, fused in self._lim_leaders():
             check = getattr(fused, "validation", None)
             if check is not None:
                 # Clear stale capture, padding and skipped-layer data before replay.
@@ -1099,7 +1107,27 @@ class NPUModelRunner(GPUModelRunner):
             finally:
                 self.max_num_tokens = global_tokens
 
+    def _invalidate_new_lim_rows(self, scheduler_output: SchedulerOutput) -> None:
+        # Core has removed finished/preempted requests and assigned the new
+        # owners. Invalidate on admission so even same-step reuse is covered.
+        resumed = getattr(scheduler_output.scheduled_cached_reqs, "resumed_req_ids", None)
+        if not scheduler_output.scheduled_new_reqs and not resumed:
+            return
+        owners = {req.req_id for req in scheduler_output.scheduled_new_reqs}
+        owners.update(resumed or ())
+        mapping = self.req_states.req_id_to_index
+        rows = [mapping[req_id] for req_id in owners if req_id in mapping]
+        if not rows:
+            return
+        indices = None
+        for _, fused in self._lim_leaders():
+            if indices is None:
+                indices = async_copy_to_gpu(np.asarray(rows, dtype=np.int64), device=self.device)
+            fused.invalidate_request_rows(indices)
+
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if getattr(self, "_lim_enabled", False):
+            self._invalidate_new_lim_rows(scheduler_output)
         if not scheduler_output.kv_cache_block_copies:
             return super().update_requests(scheduler_output)
         with defer_grouped_kv_cache_copies(

@@ -222,12 +222,11 @@ class AscendHiSparseFusedOps:
         self.is_first_fill = torch.zeros(reqs, dtype=torch.int32, device=device)
         self.copy_is_first_fill = torch.zeros_like(self.is_first_fill)
         self.num_valid_rows = torch.zeros(1, dtype=torch.int32, device=device)
-        # State rows whose request already ran a LIM call that advanced the
-        # kernel's history. -1 means "never seen", i.e. the row's first LIM call
-        # fills from scratch. The extra scratch slot absorbs the rows that do not
-        # publish (padding, unbound) so the scatter stays unique.
-        self._seen_state = torch.full((reqs + 1,), -1, dtype=torch.int32, device=device)
-        self._last_partial = torch.zeros(reqs + 1, dtype=torch.int32, device=device)
+        # Core allocates a whole Hot region once per admission. Its first
+        # physical ID is a cheap extra guard, not a request identity.
+        # -1 means unseen, 0 means fully resident. Padding uses the extra row.
+        self._last_hot_head = torch.full((reqs + 1,), -1, dtype=torch.int32, device=device)
+        self._last_offload_pages = torch.zeros(reqs + 1, dtype=torch.int32, device=device)
         self._last_seq = torch.zeros(reqs + 1, dtype=torch.int32, device=device)
         self.query_ends = torch.ones(reqs, dtype=torch.int32, device=device)
         self.seq_lens = torch.ones(reqs, dtype=torch.int32, device=device)
@@ -290,10 +289,6 @@ class AscendHiSparseFusedOps:
         """
         width = max(pages, source_pages, hot_pages)
         if self._block_tables is None:
-            # Store ordered hot pages and the offloaded set by pool row, not batch position.
-            rows = self.max_num_reqs + 1
-            self._last_hot = torch.zeros((rows, hot_pages), dtype=torch.int32, device=self.device)
-            self._last_sources = torch.zeros((rows, pages), dtype=torch.int32, device=self.device)
             self._block_tables = torch.zeros((3, self.max_num_reqs, width), dtype=torch.int32, device=self.device)
             if self._page_ids is None:
                 self._page_ids = torch.arange(pages, dtype=torch.int32, device=self.device)
@@ -302,6 +297,10 @@ class AscendHiSparseFusedOps:
         return self._block_tables
 
     # ------------------------------------------------------------------ plan
+    def invalidate_request_rows(self, rows: torch.Tensor) -> None:
+        """Fence recycled pool rows before the first forward of a new admission."""
+        self._last_hot_head.index_fill_(0, rows, -1)
+
     def plan_for_batch(
         self,
         cache: HiSparseCacheHandle,
@@ -333,7 +332,7 @@ class AscendHiSparseFusedOps:
         num_prefills = attn_metadata.num_prefills
         if num_decode == 0 and cache.runtime.is_group_leader:
             # A prefill-only step can recycle a row without a decode plan.
-            self._seen_state.fill_(-1)
+            self._last_hot_head.fill_(-1)
         if (
             num_decode <= 0
             or num_prefill < 0
@@ -446,34 +445,27 @@ class AscendHiSparseFusedOps:
         # Only the leader advances history. Followers reuse both flags for this step.
         if cache.runtime.is_group_leader:
             partial = has_hot & (offload_pages < hot_pages)
-            current_hot = hot[:, :hot_pages]
-            seen = self._seen_state.index_select(0, state_rows_i64)
+            # Normal decode can only add offloaded pages. A masked Hot
+            # head changes from zero on the first offload, even for a jump
+            # directly to capacity. A decrease always invalidates dense slots.
+            head = hot[:, 0]
+            last_head = self._last_hot_head.index_select(0, state_rows_i64)
+            last_pages = self._last_offload_pages.index_select(0, state_rows_i64)
             last_seq = self._last_seq.index_select(0, state_rows_i64)
-            last_partial = self._last_partial.index_select(0, state_rows_i64)
-            last_hot = self._last_hot.index_select(0, state_rows_i64)
-            # Source block IDs are non-negative. An absent page cannot match an old source.
-            sources = source[:, :resident_pages].masked_fill(~offloaded, -1)
-            last_sources = self._last_sources.index_select(0, state_rows_i64)
-            # Dense slots can only be extended if every old page is still offloaded
-            # and its physical destination is unchanged. Reset on either threshold crossing.
-            ready = (
-                (seen >= 0)
-                & (last_seq <= seq_lens)
-                & (last_partial == partial)
-                & (last_hot == current_hot).all(dim=1)
-                & ~((last_sources >= 0) & (last_sources != sources)).any(dim=1)
+            reset = active_valid & (
+                (last_head != head)
+                | (last_seq > seq_lens)
+                | (last_pages > offload_pages)
+                | ((last_pages < hot_pages) & (offload_pages >= hot_pages))
             )
-            reset = active_valid & ~ready
             self.is_first_fill[:num_decodes].copy_(reset)
             self.copy_is_first_fill[:num_decodes].copy_(reset | partial)
             index = self.pool_entries[:num_decodes].long()
-            # A row absent from this decode may be recycled before the next one.
-            self._seen_state.fill_(-1)
-            self._seen_state.scatter_(0, index, self.pool_entries[:num_decodes])
+            # An absent row must not resume stale history after a decode gap.
+            self._last_hot_head.fill_(-1)
+            self._last_hot_head.scatter_(0, index, head)
             self._last_seq.scatter_(0, index, seq_lens)
-            self._last_partial.scatter_(0, index, partial.int())
-            self._last_hot.index_copy_(0, index, current_hot)
-            self._last_sources.index_copy_(0, index, sources)
+            self._last_offload_pages.scatter_(0, index, offload_pages)
         return FusedPlan(
             num_decode_tokens=num_decode,
             num_prefill_tokens=num_prefill,

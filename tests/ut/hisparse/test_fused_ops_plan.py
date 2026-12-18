@@ -7,8 +7,8 @@ The v2 fused LIM takes ``is_first_fill`` instead of the old ``request_state``:
 no "no bookkeeping" state (-3) at all. A request shows its state through its
 block tables: an offloaded page is a null ``resident_block_table`` entry and
 means the request holds a hot region, whose pages give the hot budget. These
-tests pin the content-based readiness checks (first use, ordered hot
-pages, sequence monotonicity), the table alignment (stale hot rows, HMA
+tests pin the content-based readiness checks (first use, hot region
+head, sequence monotonicity), the table alignment (stale hot rows, HMA
 page stride, unbound and padded rows, one width for the three tables), the
 pool rows and the valid-row count, on CPU, without the fused kernels.
 
@@ -152,29 +152,35 @@ def test_incremental_fill_and_reset_at_capacity(crossing):
             assert (plan.hot_table[0] != 0).sum() == 80
 
 
-def test_incremental_fill_resets_on_hot_reorder_or_offload_replacement():
+def test_offload_shrink_and_same_step_row_reuse_reset_only_affected_request():
     ops = _make_ops()
     cache, leader = _make_handles()
-    cache.runtime.request_state_indices[0] = 0
-    _offload_page(cache, 0, 1)
-    metadata = _make_metadata([1], [512])
+    cache.runtime.request_state_indices[:2] = torch.tensor([1, 0])
+    cache.block_table[:2, :2] = RESIDENT_NULL_BLOCK
 
-    def flags():
-        plan = ops.plan_for_batch(cache, leader, metadata)
-        return plan.is_first_fill.item(), plan.copy_is_first_fill.item()
+    def flags(length):
+        plan = ops.plan_for_batch(cache, leader, _make_metadata([1, 1], [length, length]))
+        assert plan.copy_is_first_fill.tolist() == [1, 1]
+        return plan.is_first_fill.tolist()
 
-    assert flags() == (1, 1)
-    assert flags() == (0, 1)
-    hot = cache.runtime.hot_block_table
-    hot[0, :2] = hot[0, :2].flip(0)
-    assert flags() == (1, 1)
-    cache.source_block_table[0, 1] += 1
-    assert flags() == (1, 1)
-    _offload_page(cache, 0, 0)  # Earlier logical page, appended to existing slots.
-    assert flags() == (0, 1)
+    assert flags(512) == [1, 1]
+    assert flags(513) == [0, 0]
     cache.block_table[0, 1] = 2
-    _offload_page(cache, 0, 2)
-    assert flags() == (1, 1)
+    assert flags(514) == [0, 1]
+    # New owner or resumed request with identical Hot IDs and a longer sequence.
+    ops.invalidate_request_rows(torch.tensor([1]))
+    assert flags(515) == [1, 0]
+    assert flags(516) == [0, 0]
+
+
+def test_reappearing_state_row_cannot_reuse_history_after_gap():
+    ops = _make_ops()
+    cache, leader = _make_handles()
+    cache.runtime.request_state_indices[:2] = torch.tensor([0, 1])
+    metadata = _make_metadata([1, 1], [512, 512])
+    ops.plan_for_batch(cache, leader, metadata)
+    ops.plan_for_batch(cache, leader, _make_metadata([1], [512]))
+    assert ops.plan_for_batch(cache, leader, metadata).is_first_fill.tolist() == [0, 1]
 
 
 def test_first_call_fills_from_scratch_and_masks_stale_hot_row():
@@ -271,7 +277,7 @@ def test_fully_resident_request_publishes_without_budget():
     plan = ops.plan_for_batch(cache, leader, _make_metadata([1], [256]))
     # No -3 any more: the first LIM call fills from scratch and publishes.
     assert plan.is_first_fill[0] == 1
-    assert int(ops._seen_state[0]) == 0
+    assert int(ops._last_hot_head[0]) == 0
     assert torch.all(plan.hot_table[0] == RESIDENT_NULL_BLOCK)
     assert torch.equal(plan.resident_table[0, : cache.block_table.shape[1]], cache.block_table[0])
     assert torch.all(plan.resident_table[0, cache.block_table.shape[1] :] == RESIDENT_NULL_BLOCK)
@@ -291,7 +297,7 @@ def test_unbound_row_carries_no_residency():
     assert torch.all(plan.source_table[0] == RESIDENT_NULL_BLOCK)
     assert torch.all(plan.hot_table[0] == RESIDENT_NULL_BLOCK)
     assert plan.pool_entries.tolist() == [ops.max_num_reqs]
-    assert int(ops._seen_state[0]) == -1
+    assert int(ops._last_hot_head[0]) == -1
 
 
 def test_padded_rows_follow_num_valid_rows():
